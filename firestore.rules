@@ -1,0 +1,343 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ── Shared Hardened Primitives ──────────────────────────────────────────
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isBootstrappedAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'virendramalviya748929@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    // ── Validation Blueprints ───────────────────────────────────────────────
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'grantedBy', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        isValidId(data.grantedBy) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidEmployee(data) {
+      return data.keys().hasAll([
+          'uid', 'name', 'email', 'department', 'jobTitle', 'role',
+          'workMode', 'shiftStart', 'shiftEnd', 'weeklyTargetHours',
+          'status', 'isSeeded', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'uid', 'name', 'email', 'department', 'jobTitle', 'role',
+          'workMode', 'shiftStart', 'shiftEnd', 'weeklyTargetHours',
+          'status', 'isSeeded', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.uid) &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 60 &&
+        data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 80 &&
+        data.role is string && data.role in ['admin', 'employee'] &&
+        data.workMode is string && data.workMode in ['office', 'remote', 'hybrid'] &&
+        data.shiftStart is string && data.shiftStart.size() == 5 && data.shiftStart.matches('^([01]\\d|2[0-3]):[0-5]\\d$') &&
+        data.shiftEnd is string && data.shiftEnd.size() == 5 && data.shiftEnd.matches('^([01]\\d|2[0-3]):[0-5]\\d$') &&
+        data.weeklyTargetHours is number && data.weeklyTargetHours >= 1 && data.weeklyTargetHours <= 80 &&
+        data.status is string && data.status in ['active', 'inactive'] &&
+        data.isSeeded is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeName', 'department', 'date',
+          'clockIn', 'clockOut', 'breakMinutes', 'totalHours',
+          'status', 'workMode', 'notes', 'regularized', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeName', 'department', 'date',
+          'clockIn', 'clockOut', 'breakMinutes', 'totalHours',
+          'status', 'workMode', 'notes', 'regularized', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 80 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 60 &&
+        data.date is string && data.date.size() == 10 && data.date.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.clockIn is string && data.clockIn.size() == 5 && data.clockIn.matches('^([01]\\d|2[0-3]):[0-5]\\d$') &&
+        data.clockOut is string && data.clockOut.size() <= 5 && data.clockOut.matches('^$|^([01]\\d|2[0-3]):[0-5]\\d$') &&
+        data.breakMinutes is number && data.breakMinutes >= 0 && data.breakMinutes <= 480 &&
+        data.totalHours is number && data.totalHours >= 0 && data.totalHours <= 24 &&
+        data.status is string && data.status in ['present', 'late', 'half-day', 'absent', 'on-leave'] &&
+        data.workMode is string && data.workMode in ['office', 'remote', 'hybrid'] &&
+        data.notes is string && data.notes.size() <= 300 &&
+        data.regularized is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidLeaveRequest(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeName', 'department', 'type',
+          'startDate', 'endDate', 'reason', 'status',
+          'reviewerId', 'reviewerNote', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeName', 'department', 'type',
+          'startDate', 'endDate', 'reason', 'status',
+          'reviewerId', 'reviewerNote', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 80 &&
+        data.department is string && data.department.size() >= 1 && data.department.size() <= 60 &&
+        data.type is string && data.type in ['annual', 'sick', 'personal', 'regularization'] &&
+        data.startDate is string && data.startDate.size() == 10 && data.startDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.endDate is string && data.endDate.size() == 10 && data.endDate.matches('^\\d{4}-\\d{2}-\\d{2}$') &&
+        data.reason is string && data.reason.size() >= 3 && data.reason.size() <= 400 &&
+        data.status is string && data.status in ['pending', 'approved', 'rejected'] &&
+        data.reviewerId is string && data.reviewerId.size() <= 128 &&
+        data.reviewerNote is string && data.reviewerNote.size() <= 300 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidPerformanceReview(data) {
+      return data.keys().hasAll([
+          'employeeId', 'employeeName', 'period',
+          'productivityScore', 'reliabilityScore', 'collaborationScore', 'overallRating',
+          'summary', 'reviewerId', 'reviewerName', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'employeeId', 'employeeName', 'period',
+          'productivityScore', 'reliabilityScore', 'collaborationScore', 'overallRating',
+          'summary', 'reviewerId', 'reviewerName', 'createdAt', 'updatedAt'
+        ]) &&
+        isValidId(data.employeeId) &&
+        data.employeeName is string && data.employeeName.size() >= 1 && data.employeeName.size() <= 80 &&
+        data.period is string && data.period.size() >= 2 && data.period.size() <= 20 &&
+        data.productivityScore is number && data.productivityScore >= 0 && data.productivityScore <= 100 &&
+        data.reliabilityScore is number && data.reliabilityScore >= 0 && data.reliabilityScore <= 100 &&
+        data.collaborationScore is number && data.collaborationScore >= 0 && data.collaborationScore <= 100 &&
+        data.overallRating is number && data.overallRating >= 0 && data.overallRating <= 100 &&
+        data.summary is string && data.summary.size() >= 3 && data.summary.size() <= 500 &&
+        isValidId(data.reviewerId) &&
+        data.reviewerName is string && data.reviewerName.size() >= 1 && data.reviewerName.size() <= 80 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // ── Collection Match Blocks ─────────────────────────────────────────────
+
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isVerifiedUser() &&
+        isValidId(adminId) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == adminId &&
+        incoming().createdAt == request.time &&
+        isAdmin();
+      allow update: if false;
+      allow delete: if isVerifiedUser() && isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    match /employees/{employeeId} {
+      allow get: if isSignedIn() && isValidId(employeeId) && (isOwner(employeeId) || isAdmin());
+      allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(employeeId) &&
+        isValidEmployee(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          isAdmin() ||
+          (
+            isOwner(employeeId) &&
+            incoming().uid == request.auth.uid &&
+            incoming().role == 'employee' &&
+            incoming().status == 'active' &&
+            incoming().isSeeded == false
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(employeeId) &&
+        isValidEmployee(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().uid == existing().uid &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'email', 'department', 'jobTitle', 'role',
+              'workMode', 'shiftStart', 'shiftEnd', 'weeklyTargetHours',
+              'status', 'updatedAt'
+            ])
+          ) ||
+          (
+            isOwner(employeeId) &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().isSeeded == existing().isSeeded &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'department', 'jobTitle', 'workMode', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(employeeId) && isAdmin();
+    }
+
+    match /attendance/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && (isAdmin() || existing().employeeId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.employeeId == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(recordId) &&
+        isValidAttendance(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            existsAfter(/databases/$(database)/documents/employees/$(incoming().employeeId))
+          ) ||
+          (
+            incoming().employeeId == request.auth.uid &&
+            incoming().regularized == false &&
+            exists(/databases/$(database)/documents/employees/$(request.auth.uid))
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(recordId) &&
+        isValidAttendance(incoming()) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().date == existing().date &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'employeeName', 'department', 'clockIn', 'clockOut',
+              'breakMinutes', 'totalHours', 'status', 'workMode',
+              'notes', 'regularized', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().employeeId == request.auth.uid &&
+            existing().clockOut == '' &&
+            incoming().clockOut != '' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'clockOut', 'breakMinutes', 'totalHours', 'status', 'notes', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() && isValidId(recordId) && isAdmin();
+    }
+
+    match /leaveRequests/{requestId} {
+      allow get: if isSignedIn() && isValidId(requestId) && (isAdmin() || existing().employeeId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.employeeId == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidLeaveRequest(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().status == 'pending' &&
+        incoming().reviewerId == '' &&
+        incoming().reviewerNote == '' &&
+        (
+          (
+            isAdmin() &&
+            existsAfter(/databases/$(database)/documents/employees/$(incoming().employeeId))
+          ) ||
+          (
+            incoming().employeeId == request.auth.uid &&
+            exists(/databases/$(database)/documents/employees/$(request.auth.uid))
+          )
+        );
+      allow update: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        isValidLeaveRequest(incoming()) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (
+          (
+            isAdmin() &&
+            incoming().status in ['approved', 'rejected'] &&
+            incoming().reviewerId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'reviewerId', 'reviewerNote', 'updatedAt'
+            ])
+          ) ||
+          (
+            existing().employeeId == request.auth.uid &&
+            existing().status == 'pending' &&
+            incoming().status == 'pending' &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'type', 'startDate', 'endDate', 'reason', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isVerifiedUser() &&
+        isValidId(requestId) &&
+        (isAdmin() || (existing().employeeId == request.auth.uid && existing().status == 'pending'));
+    }
+
+    match /performanceReviews/{reviewId} {
+      allow get: if isSignedIn() && isValidId(reviewId) && (isAdmin() || existing().employeeId == request.auth.uid);
+      allow list: if isSignedIn() && (isAdmin() || resource.data.employeeId == request.auth.uid);
+      allow create: if isVerifiedUser() &&
+        isAdmin() &&
+        isValidId(reviewId) &&
+        isValidPerformanceReview(incoming()) &&
+        incoming().reviewerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/employees/$(incoming().employeeId));
+      allow update: if isVerifiedUser() &&
+        isAdmin() &&
+        isValidId(reviewId) &&
+        isValidPerformanceReview(incoming()) &&
+        incoming().employeeId == existing().employeeId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'employeeName', 'period', 'productivityScore', 'reliabilityScore',
+          'collaborationScore', 'overallRating', 'summary',
+          'reviewerId', 'reviewerName', 'updatedAt'
+        ]);
+      allow delete: if isVerifiedUser() && isAdmin() && isValidId(reviewId);
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "TempoLedger",
+  "description": "Employee attendance management system with separate employee and admin panels and individual performance analysis.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
