@@ -4,11 +4,16 @@ export const ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 export const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
 export const TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d$/;
 export const TIME_OR_EMPTY_REGEX = /^$|^([01]\d|2[0-3]):[0-5]\d$/;
+export const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const USERNAME_REGEX = /^[a-z0-9._-]{3,32}$/;
 
 export const LIMITS = {
   idMax: 128,
   nameMax: 80,
   emailMax: 120,
+  usernameMax: 32,
+  passwordMin: 6,
+  passwordMax: 128,
   departmentMax: 60,
   jobTitleMax: 80,
   notesMax: 300,
@@ -20,6 +25,28 @@ export const LIMITS = {
 
 export function sanitizeStr(value: string, maxLen: number): string {
   return value.trim().slice(0, maxLen);
+}
+
+export function sanitizeEmail(value: string): string {
+  const cleaned = value.trim().toLowerCase().slice(0, LIMITS.emailMax);
+  return EMAIL_REGEX.test(cleaned) ? cleaned : '';
+}
+
+export function normalizeUsername(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '')
+    .slice(0, LIMITS.usernameMax);
+}
+
+export function isValidUsername(value: string): boolean {
+  return USERNAME_REGEX.test(value.trim().toLowerCase());
+}
+
+export function usernameToAuthEmail(username: string): string {
+  const clean = normalizeUsername(username);
+  return `${clean}@employee.tempoledger.app`;
 }
 
 export function sanitizeId(value: string): string {

@@ -1,13 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Camera,
   Check,
   Database,
   Download,
+  Eye,
+  EyeOff,
+  Mail,
   Pencil,
   Plus,
   QrCode,
   Search,
+  Settings2,
   Trash2,
   UserPlus,
   X,
@@ -22,6 +25,7 @@ import {
   seedSampleWorkforce,
 } from '../lib/attendanceService';
 import { exportAttendanceCsv } from '../lib/analytics';
+import { toFriendlyMessage } from '../lib/errors';
 import {
   buildEmployeeQrString,
   buildStationQrString,
@@ -29,7 +33,19 @@ import {
   getQrCooldownStatus,
   parseQrPayload,
 } from '../lib/qrAttendance';
-import { getTodayDateStr } from '../lib/validation';
+import {
+  getTodayDateStr,
+  isValidUsername,
+  LIMITS,
+  normalizeUsername,
+  sanitizeEmail,
+} from '../lib/validation';
+import {
+  collectAdminEmails,
+  dispatchLateEmailAlert,
+  sendDirectEmailMessage,
+  type LateEmailAlertBundle,
+} from '../lib/email';
 import type {
   AdminTab,
   AttendanceRecord,
@@ -40,7 +56,8 @@ import type {
   UserRole,
   WorkMode,
 } from '../types';
-import { QrBadgeModal, QrScannerModal } from './QrCodeModal';
+import { LateEmailAlertCard } from './LateEmailAlertCard';
+import { LiveQrScanner, QrBadgeModal } from './QrCodeModal';
 import { AttendanceStatusText, LeaveStatusText } from './StatusBadge';
 
 export function AdminPanel({
@@ -52,7 +69,8 @@ export function AdminPanel({
   onInspectEmployee: (employeeId: string) => void;
   onOpenQrTab?: () => void;
 }) {
-  const { profile, employees, attendanceRecords, leaveRequests } = useApp();
+  const { profile, employees, attendanceRecords, leaveRequests, emailConfig, updateEmailConfig } =
+    useApp();
 
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -62,9 +80,13 @@ export function AdminPanel({
   const [empDeptFilter, setEmpDeptFilter] = useState('all');
   const [empModalOpen, setEmpModalOpen] = useState(false);
   const [editingEmp, setEditingEmp] = useState<EmployeeProfile | null>(null);
+  const [empModalError, setEmpModalError] = useState<string | null>(null);
+  const [showEmpPassword, setShowEmpPassword] = useState(false);
   const [empForm, setEmpForm] = useState({
     name: '',
     email: '',
+    username: '',
+    password: '',
     department: 'Engineering',
     jobTitle: '',
     role: 'employee' as UserRole,
@@ -73,6 +95,17 @@ export function AdminPanel({
     shiftEnd: '18:00',
     weeklyTargetHours: 40,
     status: 'active' as EmployeeStatus,
+  });
+  const [lateEmailAlert, setLateEmailAlert] = useState<LateEmailAlertBundle | null>(null);
+  const [emailModalEmp, setEmailModalEmp] = useState<EmployeeProfile | null>(null);
+  const [emailSubject, setEmailSubject] = useState('');
+  const [emailBody, setEmailBody] = useState('');
+  const [emailFallbackUrl, setEmailFallbackUrl] = useState<string | null>(null);
+  const [emailSettingsOpen, setEmailSettingsOpen] = useState(false);
+  const [emailSettingsError, setEmailSettingsError] = useState<string | null>(null);
+  const [emailSettingsForm, setEmailSettingsForm] = useState({
+    emailFrom: '',
+    adminAlertEmail: '',
   });
 
   // Logs filters & modal
@@ -100,7 +133,6 @@ export function AdminPanel({
   // QR Attendance station & kiosk scanner
   const [stationName, setStationName] = useState('Main Office');
   const [stationQrUrl, setStationQrUrl] = useState('');
-  const [kioskScannerOpen, setKioskScannerOpen] = useState(false);
   const [badgeEmployee, setBadgeEmployee] = useState<EmployeeProfile | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [lastScannedResult, setLastScannedResult] = useState<{
@@ -145,6 +177,31 @@ export function AdminPanel({
     [employees]
   );
 
+  const directoryEmailOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: Array<{ email: string; label: string }> = [];
+    const addOption = (email: string | undefined, name: string, roleLabel: string) => {
+      const clean = sanitizeEmail(email || '');
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      options.push({ email: clean, label: `${name} (${roleLabel}) · ${clean}` });
+    };
+    if (profile) {
+      addOption(profile.email, profile.name, 'Signed-in User');
+    }
+    for (const emp of employees) {
+      if (emp.role === 'admin' && emp.status === 'active') {
+        addOption(emp.email, emp.name, 'Admin');
+      }
+    }
+    for (const emp of employees) {
+      if (emp.role !== 'admin' && emp.status === 'active') {
+        addOption(emp.email, emp.name, emp.department || 'Staff');
+      }
+    }
+    return options;
+  }, [employees, profile]);
+
   const todayLogs = useMemo(
     () => attendanceRecords.filter((r) => r.date === today),
     [attendanceRecords, today]
@@ -171,6 +228,7 @@ export function AdminPanel({
         return (
           e.name.toLowerCase().includes(q) ||
           e.email.toLowerCase().includes(q) ||
+          (e.username || '').toLowerCase().includes(q) ||
           e.jobTitle.toLowerCase().includes(q)
         );
       }
@@ -201,9 +259,13 @@ export function AdminPanel({
 
   const openNewEmployeeModal = () => {
     setEditingEmp(null);
+    setEmpModalError(null);
+    setShowEmpPassword(false);
     setEmpForm({
       name: '',
       email: '',
+      username: '',
+      password: '',
       department: 'Engineering',
       jobTitle: '',
       role: 'employee',
@@ -218,9 +280,13 @@ export function AdminPanel({
 
   const openEditEmployeeModal = (emp: EmployeeProfile) => {
     setEditingEmp(emp);
+    setEmpModalError(null);
+    setShowEmpPassword(false);
     setEmpForm({
       name: emp.name,
       email: emp.email,
+      username: emp.username || '',
+      password: '',
       department: emp.department,
       jobTitle: emp.jobTitle,
       role: emp.role,
@@ -233,20 +299,150 @@ export function AdminPanel({
     setEmpModalOpen(true);
   };
 
+  const triggerLateEmail = async (
+    emp: EmployeeProfile,
+    date: string,
+    clockIn: string
+  ) => {
+    const adminEmails = collectAdminEmails(employees, profile, emailConfig.adminAlertEmail);
+    const alert = await dispatchLateEmailAlert({
+      employee: emp,
+      date,
+      clockIn,
+      adminEmails,
+      emailFrom: emailConfig.emailFrom,
+    });
+    setLateEmailAlert(alert);
+    return alert;
+  };
+
+  const openEmailSettingsModal = () => {
+    setEmailSettingsError(null);
+    setEmailSettingsForm({
+      emailFrom: emailConfig.emailFrom || profile?.email || '',
+      adminAlertEmail: emailConfig.adminAlertEmail || profile?.email || '',
+    });
+    setEmailSettingsOpen(true);
+  };
+
+  const handleSaveEmailSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanFrom = sanitizeEmail(emailSettingsForm.emailFrom);
+    const cleanAdmin = sanitizeEmail(emailSettingsForm.adminAlertEmail);
+    if (!cleanFrom || !cleanAdmin) {
+      setEmailSettingsError('Please choose or enter valid email addresses for both fields.');
+      return;
+    }
+    setBusy(true);
+    setEmailSettingsError(null);
+    setFeedback(null);
+    try {
+      await updateEmailConfig({
+        emailFrom: cleanFrom,
+        adminAlertEmail: cleanAdmin,
+      });
+      setEmailSettingsOpen(false);
+      setFeedback({
+        type: 'ok',
+        text: `Email routing updated: sending from ${cleanFrom}, late admin alerts to ${cleanAdmin}.`,
+      });
+    } catch (err) {
+      setEmailSettingsError(
+        toFriendlyMessage(err, 'Could not update email settings. Please try again.')
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const openComposeEmailModal = (emp: EmployeeProfile) => {
+    setEmailModalEmp(emp);
+    setEmailSubject(`Attendance Update — ${emp.name}`);
+    setEmailBody(`Hi ${emp.name},\n\n`);
+    setEmailFallbackUrl(null);
+  };
+
+  const handleSendDirectEmail = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!emailModalEmp || !profile) return;
+    setBusy(true);
+    setFeedback(null);
+    setEmailFallbackUrl(null);
+    try {
+      const res = await sendDirectEmailMessage({
+        to: emailModalEmp.email,
+        subject: emailSubject,
+        message: emailBody,
+        senderName: profile.name,
+        emailFrom: emailConfig.emailFrom,
+      });
+      if (res.sent) {
+        setEmailModalEmp(null);
+        setFeedback({
+          type: 'ok',
+          text: `Email message sent to ${emailModalEmp.name} (${emailModalEmp.email}).`,
+        });
+      } else if (!res.configured) {
+        setEmailFallbackUrl(res.mailtoUrl);
+        setFeedback({
+          type: 'ok',
+          text: `Email message ready for ${emailModalEmp.name}. Click "Open Email App" below or configure SMTP/Resend in server settings for automatic sending.`,
+        });
+      } else {
+        setEmailFallbackUrl(res.mailtoUrl);
+        setFeedback({
+          type: 'err',
+          text: 'Could not send email via server right now. You can use the Open Email App button instead.',
+        });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleSaveEmployee = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!profile) return;
+    setEmpModalError(null);
+
+    if (!editingEmp) {
+      if (!isValidUsername(empForm.username)) {
+        setEmpModalError(
+          'Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.'
+        );
+        return;
+      }
+      const normalized = normalizeUsername(empForm.username);
+      const duplicate = employees.some(
+        (item) => (item.username || '').toLowerCase() === normalized
+      );
+      if (duplicate) {
+        setEmpModalError('This username is already assigned to another employee.');
+        return;
+      }
+      if (empForm.password.length < LIMITS.passwordMin) {
+        setEmpModalError('Password must be at least 6 characters long.');
+        return;
+      }
+    }
+
     setBusy(true);
     setFeedback(null);
     try {
       await adminUpsertEmployee(editingEmp ? editingEmp.uid : null, empForm, profile.uid);
+      const savedName = empForm.name;
+      const savedUsername = normalizeUsername(empForm.username);
+      setEmpForm((prev) => ({ ...prev, password: '' }));
       setEmpModalOpen(false);
       setFeedback({
         type: 'ok',
-        text: editingEmp ? `Updated ${empForm.name}.` : `Added ${empForm.name} to directory.`,
+        text: editingEmp
+          ? `Updated ${savedName}.`
+          : `Added ${savedName} (@${savedUsername}) to directory with login credentials.`,
       });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
+      const msg = toFriendlyMessage(err, 'Could not save employee details. Please try again.');
+      setEmpModalError(msg);
     } finally {
       setBusy(false);
     }
@@ -306,9 +502,22 @@ export function AdminPanel({
         regularized: logForm.regularized,
       });
       setLogModalOpen(false);
-      setFeedback({ type: 'ok', text: 'Attendance record saved.' });
+      if (logForm.status === 'late') {
+        const alert = await triggerLateEmail(targetEmp, logForm.date, logForm.clockIn);
+        setFeedback({
+          type: 'ok',
+          text: alert.autoSent
+            ? `Attendance saved. Late email alert sent to ${targetEmp.name} and Admin.`
+            : `Attendance saved as late. Use the email alert below to notify ${targetEmp.name} and Admin.`,
+        });
+      } else {
+        setFeedback({ type: 'ok', text: 'Attendance record saved.' });
+      }
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Could not save attendance record. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -320,7 +529,10 @@ export function AdminPanel({
       await adminDeleteAttendanceLog(id);
       setFeedback({ type: 'ok', text: 'Attendance record removed.' });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Could not remove attendance record. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -334,7 +546,10 @@ export function AdminPanel({
       await adminReviewLeaveRequest(reqId, decision, profile.uid, reviewNotes[reqId] || '');
       setFeedback({ type: 'ok', text: `Request ${decision}.` });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Action failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Could not update leave request. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -353,14 +568,16 @@ export function AdminPanel({
           : 'Sample workforce already present.',
       });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Seed failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Could not load sample workforce right now. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
   };
 
   const handleKioskQrDetected = async (rawText: string) => {
-    setKioskScannerOpen(false);
     const parsed = parseQrPayload(rawText);
     if (!parsed.valid) {
       setFeedback({ type: 'err', text: parsed.error });
@@ -380,7 +597,7 @@ export function AdminPanel({
     if (!targetEmp) {
       setFeedback({
         type: 'err',
-        text: `Employee (${scannedUid}) was not found in the active directory.`,
+        text: 'This employee badge was not found in the active directory.',
       });
       return;
     }
@@ -393,13 +610,25 @@ export function AdminPanel({
       const timeNow = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       setNowMs(Date.now());
       if (outcome.status === 'clocked-in') {
+        const isLate = outcome.attendanceStatus === 'late';
         setLastScannedResult({
           name: targetEmp.name,
           department: targetEmp.department,
-          outcome: 'Clocked In · Next scan in 1 hr',
+          outcome: isLate ? 'Clocked In (Late) · Email Alert Ready' : 'Clocked In · Next scan in 1 hr',
           time: timeNow,
+          blocked: isLate,
         });
-        setFeedback({ type: 'ok', text: `${targetEmp.name} clocked in via QR at ${timeNow}.` });
+        if (isLate) {
+          const alert = await triggerLateEmail(targetEmp, outcome.date, outcome.clockIn);
+          setFeedback({
+            type: 'ok',
+            text: alert.autoSent
+              ? `${targetEmp.name} clocked in late at ${outcome.clockIn}. Email alert sent to employee and admin.`
+              : `${targetEmp.name} clocked in late at ${outcome.clockIn}. Email alert prepared for employee and admin.`,
+          });
+        } else {
+          setFeedback({ type: 'ok', text: `${targetEmp.name} clocked in via QR at ${timeNow}.` });
+        }
       } else if (outcome.status === 'clocked-out') {
         setLastScannedResult({
           name: targetEmp.name,
@@ -436,7 +665,7 @@ export function AdminPanel({
     } catch (err) {
       setFeedback({
         type: 'err',
-        text: err instanceof Error ? err.message : 'Unable to record QR attendance.',
+        text: toFriendlyMessage(err, 'Unable to record attendance right now. Please try again.'),
       });
     } finally {
       setBusy(false);
@@ -464,6 +693,77 @@ export function AdminPanel({
                 <X className="w-4 h-4" />
               </button>
             </div>
+
+            {empModalError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                {empModalError}
+              </div>
+            )}
+
+            {!editingEmp ? (
+              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg space-y-3">
+                <div className="text-xs font-semibold text-slate-800">
+                  Employee Login Credentials (Set by Admin)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-slate-700">Username</label>
+                    <input
+                      type="text"
+                      required
+                      maxLength={32}
+                      value={empForm.username}
+                      onChange={(e) =>
+                        setEmpForm({ ...empForm, username: e.target.value.toLowerCase() })
+                      }
+                      placeholder="e.g. john.doe"
+                      className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg font-mono"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-xs font-medium text-slate-700">
+                      Password (min 6 chars)
+                    </label>
+                    <div className="relative">
+                      <input
+                        type={showEmpPassword ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        maxLength={128}
+                        value={empForm.password}
+                        onChange={(e) => setEmpForm({ ...empForm, password: e.target.value })}
+                        placeholder="Set employee password"
+                        className="w-full h-9 pl-3 pr-9 text-sm bg-white border border-slate-200 rounded-lg"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowEmpPassword((prev) => !prev)}
+                        aria-label={showEmpPassword ? 'Hide password' : 'Show password'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                      >
+                        {showEmpPassword ? (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        ) : (
+                          <Eye className="w-3.5 h-3.5" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              editingEmp.username && (
+                <div className="px-3.5 py-2.5 bg-slate-50 border border-slate-200 rounded-lg text-xs text-slate-600 flex items-center justify-between gap-2">
+                  <span>
+                    Login Username:{' '}
+                    <span className="font-mono font-semibold text-slate-900">
+                      @{editingEmp.username}
+                    </span>
+                  </span>
+                  <span className="text-slate-400">Set at creation</span>
+                </div>
+              )
+            )}
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="space-y-1">
@@ -718,15 +1018,6 @@ export function AdminPanel({
           </form>
         </div>
       )}
-      {kioskScannerOpen && (
-        <QrScannerModal
-          title="Admin Kiosk QR Scanner"
-          subtitle="Scan an employee's personal QR badge to log their Clock In or Clock Out."
-          onDetected={handleKioskQrDetected}
-          onClose={() => setKioskScannerOpen(false)}
-        />
-      )}
-
       {badgeEmployee && (
         <QrBadgeModal
           title={badgeEmployee.name}
@@ -735,6 +1026,242 @@ export function AdminPanel({
           downloadName={`badge_${badgeEmployee.uid}.png`}
           onClose={() => setBadgeEmployee(null)}
         />
+      )}
+      {emailModalEmp && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSendDirectEmail}
+            className="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-6 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-semibold text-slate-900">
+                  Send Email to {emailModalEmp.name}
+                </h3>
+                <p className="text-xs text-slate-500 font-mono">
+                  To: {emailModalEmp.email}
+                  {(emailConfig.emailFrom || profile?.email) && (
+                    <span className="ml-2 text-slate-400">
+                      · From: {emailConfig.emailFrom || profile?.email}
+                    </span>
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEmailModalEmp(null)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-slate-700">Subject</label>
+              <input
+                type="text"
+                required
+                maxLength={140}
+                value={emailSubject}
+                onChange={(e) => setEmailSubject(e.target.value)}
+                className="w-full h-9 px-3 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="block text-xs font-medium text-slate-700">Message</label>
+              <textarea
+                rows={5}
+                required
+                maxLength={2000}
+                value={emailBody}
+                onChange={(e) => setEmailBody(e.target.value)}
+                placeholder="Write your email message..."
+                className="w-full p-3 text-sm border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            {emailFallbackUrl && (
+              <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between gap-3">
+                <span className="text-xs text-blue-800">
+                  Ready to send via your default email client:
+                </span>
+                <a
+                  href={emailFallbackUrl}
+                  onClick={() => setEmailModalEmp(null)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-md shrink-0"
+                >
+                  <Mail className="w-3.5 h-3.5" />
+                  Open Email App
+                </a>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-3 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setEmailModalEmp(null)}
+                className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+              >
+                <Mail className="w-3.5 h-3.5" />
+                {busy ? 'Sending...' : 'Send Email'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+      {emailSettingsOpen && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleSaveEmailSettings}
+            className="bg-white border border-slate-200 rounded-xl max-w-lg w-full p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-semibold text-slate-900">Email Alert Routing</h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Auto-selected from your signed-in account. Choose another directory user or edit below.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEmailSettingsOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {emailSettingsError && (
+              <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+                {emailSettingsError}
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-700">
+                Sender Email (EMAIL_FROM)
+              </label>
+              {directoryEmailOptions.length > 0 && (
+                <select
+                  value={
+                    directoryEmailOptions.some((opt) => opt.email === emailSettingsForm.emailFrom)
+                      ? emailSettingsForm.emailFrom
+                      : ''
+                  }
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setEmailSettingsForm((prev) => ({ ...prev, emailFrom: e.target.value }));
+                    }
+                  }}
+                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="">Select user email from directory...</option>
+                  {directoryEmailOptions.map((opt) => (
+                    <option key={`from-${opt.email}`} value={opt.email}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <input
+                type="email"
+                required
+                maxLength={120}
+                value={emailSettingsForm.emailFrom}
+                onChange={(e) =>
+                  setEmailSettingsForm((prev) => ({ ...prev, emailFrom: e.target.value }))
+                }
+                placeholder="sender@company.com"
+                className="w-full h-9 px-3 text-sm font-mono border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-slate-700">
+                Admin Late Alert Email (ADMIN_ALERT_EMAIL)
+              </label>
+              {directoryEmailOptions.length > 0 && (
+                <select
+                  value={
+                    directoryEmailOptions.some(
+                      (opt) => opt.email === emailSettingsForm.adminAlertEmail
+                    )
+                      ? emailSettingsForm.adminAlertEmail
+                      : ''
+                  }
+                  onChange={(e) => {
+                    if (e.target.value) {
+                      setEmailSettingsForm((prev) => ({ ...prev, adminAlertEmail: e.target.value }));
+                    }
+                  }}
+                  className="w-full h-9 px-3 text-xs bg-slate-50 border border-slate-200 rounded-lg"
+                >
+                  <option value="">Select admin/user email from directory...</option>
+                  {directoryEmailOptions.map((opt) => (
+                    <option key={`admin-${opt.email}`} value={opt.email}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <input
+                type="email"
+                required
+                maxLength={120}
+                value={emailSettingsForm.adminAlertEmail}
+                onChange={(e) =>
+                  setEmailSettingsForm((prev) => ({ ...prev, adminAlertEmail: e.target.value }))
+                }
+                placeholder="admin@company.com"
+                className="w-full h-9 px-3 text-sm font-mono border border-slate-200 rounded-lg"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
+              {profile?.email ? (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setEmailSettingsForm({
+                      emailFrom: profile.email,
+                      adminAlertEmail: profile.email,
+                    })
+                  }
+                  className="text-xs font-medium text-blue-600 hover:text-blue-700 cursor-pointer"
+                >
+                  Use My Account Email ({profile.email})
+                </button>
+              ) : (
+                <span />
+              )}
+
+              <div className="flex items-center gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => setEmailSettingsOpen(false)}
+                  className="px-4 py-2 text-sm font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="px-4 py-2 text-sm font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 cursor-pointer"
+                >
+                  {busy ? 'Saving...' : 'Save Settings'}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
       )}
     </>
   );
@@ -762,6 +1289,13 @@ export function AdminPanel({
           >
             {feedback.text}
           </div>
+        )}
+
+        {lateEmailAlert && (
+          <LateEmailAlertCard
+            alert={lateEmailAlert}
+            onDismiss={() => setLateEmailAlert(null)}
+          />
         )}
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
@@ -818,37 +1352,22 @@ export function AdminPanel({
             </div>
           </section>
 
-          {/* Admin Kiosk Scanner */}
+          {/* Always-On Admin Kiosk Scanner */}
           <section className="lg:col-span-6 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
-            <div className="space-y-2">
+            <div className="space-y-1">
               <h2 className="text-base font-semibold text-slate-900">
-                Take Attendance by Scanning Employee QR
+                Always-On Employee QR Scanner
               </h2>
               <p className="text-xs text-slate-500 leading-relaxed">
-                Open the camera scanner (or upload a saved QR badge image) to scan an employee&apos;s personal QR pass. Each employee&apos;s QR code can be scanned once per hour (60-minute cooldown).
+                Scanner remains continuously active for walk-up employee QR badges (1 scan per employee per hour).
               </p>
             </div>
 
-            <div className="bg-slate-50 border border-slate-200 rounded-xl p-8 flex flex-col items-center justify-center text-center space-y-4">
-              <div className="w-14 h-14 rounded-xl bg-white border border-slate-200 flex items-center justify-center text-blue-600">
-                <Camera className="w-7 h-7" />
-              </div>
-              <div className="space-y-1 max-w-xs">
-                <div className="text-sm font-medium text-slate-900">Kiosk Scanner Ready</div>
-                <div className="text-xs text-slate-500">
-                  Works with live webcam or uploaded QR PNG badges · 1 scan/hr per employee
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={busy}
-                onClick={() => setKioskScannerOpen(true)}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
-              >
-                <QrCode className="w-4 h-4" />
-                Scan Employee QR Code
-              </button>
-            </div>
+            <LiveQrScanner
+              onDetected={handleKioskQrDetected}
+              busy={busy}
+              label="Kiosk Scanner Always On"
+            />
 
             {lastScannedResult ? (
               <div
@@ -986,6 +1505,13 @@ export function AdminPanel({
           </div>
         )}
 
+        {lateEmailAlert && (
+          <LateEmailAlertCard
+            alert={lateEmailAlert}
+            onDismiss={() => setLateEmailAlert(null)}
+          />
+        )}
+
         {/* Top Action Strip */}
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div>
@@ -1016,6 +1542,14 @@ export function AdminPanel({
                 Load Sample Workforce
               </button>
             )}
+            <button
+              type="button"
+              onClick={openEmailSettingsModal}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer whitespace-nowrap"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+              Email Settings
+            </button>
             <button
               type="button"
               onClick={openNewEmployeeModal}
@@ -1116,7 +1650,17 @@ export function AdminPanel({
                             <span className="text-xs text-slate-400">Not Logged</span>
                           )}
                         </td>
-                        <td className="py-2.5 px-4 text-right">
+                        <td className="py-2.5 px-4 text-right space-x-3 whitespace-nowrap">
+                          {rec?.status === 'late' && (
+                            <button
+                              type="button"
+                              onClick={() => void triggerLateEmail(emp, rec.date, rec.clockIn)}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
+                            >
+                              <Mail className="w-3.5 h-3.5" />
+                              Email
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onInspectEmployee(emp.uid)}
@@ -1215,6 +1759,15 @@ export function AdminPanel({
 
               <button
                 type="button"
+                onClick={openEmailSettingsModal}
+                className="inline-flex items-center gap-1.5 h-9 px-3 text-xs font-medium text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg cursor-pointer whitespace-nowrap"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                Email Settings
+              </button>
+
+              <button
+                type="button"
                 onClick={openNewEmployeeModal}
                 className="inline-flex items-center gap-1.5 h-9 px-3.5 text-xs font-medium text-white bg-blue-600 hover:bg-blue-700 rounded-lg cursor-pointer whitespace-nowrap"
               >
@@ -1241,7 +1794,14 @@ export function AdminPanel({
                 {filteredEmployees.map((emp) => (
                   <tr key={emp.uid} className="hover:bg-slate-50/70">
                     <td className="py-3 px-4">
-                      <div className="font-medium text-slate-900">{emp.name}</div>
+                      <div className="font-medium text-slate-900">
+                        {emp.name}
+                        {emp.username && (
+                          <span className="ml-2 font-mono text-xs font-normal text-blue-600">
+                            @{emp.username}
+                          </span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-500">{emp.email}</div>
                     </td>
                     <td className="py-3 px-4">
@@ -1269,6 +1829,14 @@ export function AdminPanel({
                       </span>
                     </td>
                     <td className="py-3 px-4 text-right space-x-3 whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => openComposeEmailModal(emp)}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
+                      >
+                        <Mail className="w-3 h-3" />
+                        Email
+                      </button>
                       <button
                         type="button"
                         onClick={() => onInspectEmployee(emp.uid)}
@@ -1310,6 +1878,13 @@ export function AdminPanel({
           >
             {feedback.text}
           </div>
+        )}
+
+        {lateEmailAlert && (
+          <LateEmailAlertCard
+            alert={lateEmailAlert}
+            onDismiss={() => setLateEmailAlert(null)}
+          />
         )}
 
         <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -1419,6 +1994,22 @@ export function AdminPanel({
                         {rec.notes || '—'}
                       </td>
                       <td className="py-2.5 px-4 text-right space-x-3 whitespace-nowrap">
+                        {rec.status === 'late' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const emp = employees.find((e) => e.uid === rec.employeeId);
+                              if (emp) {
+                                void triggerLateEmail(emp, rec.date, rec.clockIn);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 text-xs font-medium text-blue-700 hover:text-blue-800 cursor-pointer"
+                            title="Send late arrival email alert"
+                          >
+                            <Mail className="w-3.5 h-3.5" />
+                            Email
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => openEditLogModal(rec)}

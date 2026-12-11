@@ -34,16 +34,6 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public render() {
     if (this.state.hasError) {
-      let displayMessage = this.state.errorMessage;
-      try {
-        const parsed = JSON.parse(this.state.errorMessage);
-        if (parsed?.error) {
-          displayMessage = `${parsed.error} (${parsed.operationType || 'operation'} on ${parsed.path || 'database'})`;
-        }
-      } catch {
-        // Not a JSON FirestoreErrorInfo string
-      }
-
       return (
         <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
           <div className="max-w-lg w-full bg-white border border-slate-200 rounded-xl p-6 space-y-4">
@@ -51,8 +41,8 @@ export class ErrorBoundary extends Component<Props, State> {
               <AlertTriangle className="w-5 h-5 shrink-0" />
               <h2 className="text-lg font-semibold text-slate-900">Something went wrong</h2>
             </div>
-            <p className="text-sm text-slate-600 leading-relaxed break-words">
-              {displayMessage}
+            <p className="text-sm text-slate-600 leading-relaxed">
+              Something unexpected happened while loading this page. Please reload to continue.
             </p>
             <div className="pt-2">
               <button

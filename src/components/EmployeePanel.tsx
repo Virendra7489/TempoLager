@@ -19,25 +19,28 @@ import {
   withdrawLeaveRequest,
 } from '../lib/attendanceService';
 import { exportAttendanceCsv } from '../lib/analytics';
+import { toFriendlyMessage } from '../lib/errors';
 import { buildEmployeeQrString, getQrCooldownStatus, parseQrPayload } from '../lib/qrAttendance';
 import {
   formatHours,
   getTodayDateStr,
   parseTimeToMinutes,
 } from '../lib/validation';
+import { dispatchLateEmailAlert, type LateEmailAlertBundle } from '../lib/email';
 import type { AttendanceStatus, EmployeeTab, LeaveType } from '../types';
-import { QrBadgeModal, QrScannerModal } from './QrCodeModal';
+import { LateEmailAlertCard } from './LateEmailAlertCard';
+import { LiveQrScanner, QrBadgeModal } from './QrCodeModal';
 import { AttendanceStatusText, LeaveStatusText } from './StatusBadge';
 
 export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
-  const { profile, attendanceRecords, leaveRequests } = useApp();
+  const { profile, attendanceRecords, leaveRequests, emailConfig } = useApp();
 
   const [nowTime, setNowTime] = useState(() => new Date());
   const [notes, setNotes] = useState('');
   const [breakMinutes, setBreakMinutes] = useState(30);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [scannerOpen, setScannerOpen] = useState(false);
+  const [lateEmailAlert, setLateEmailAlert] = useState<LateEmailAlertBundle | null>(null);
   const [badgeOpen, setBadgeOpen] = useState(false);
 
   // Filters for personal attendance history
@@ -128,11 +131,31 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
     setBusy(true);
     setFeedback(null);
     try {
-      await clockInEmployee(profile, 'office', notes);
+      const result = await clockInEmployee(profile, 'office', notes);
       setNotes('');
-      setFeedback({ type: 'ok', text: 'Clocked in for today.' });
+      if (result.status === 'late') {
+        const alert = await dispatchLateEmailAlert({
+          employee: profile,
+          date: result.date,
+          clockIn: result.clockIn,
+          adminEmails: emailConfig.adminAlertEmail ? [emailConfig.adminAlertEmail] : undefined,
+          emailFrom: emailConfig.emailFrom,
+        });
+        setLateEmailAlert(alert);
+        setFeedback({
+          type: 'ok',
+          text: alert.autoSent
+            ? `Clocked in late at ${result.clockIn}. Email alert sent to you and Admin.`
+            : `Clocked in late at ${result.clockIn}. Email alert prepared for you and Admin below.`,
+        });
+      } else {
+        setFeedback({ type: 'ok', text: 'Clocked in for today.' });
+      }
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Clock-in failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Unable to clock in right now. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -147,14 +170,16 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
       setNotes('');
       setFeedback({ type: 'ok', text: 'Shift completed and logged.' });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Clock-out failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Unable to clock out right now. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
   };
 
   const handleQrScanned = async (rawText: string) => {
-    setScannerOpen(false);
     if (!profile) return;
 
     const parsed = parseQrPayload(rawText);
@@ -163,26 +188,23 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
       return;
     }
 
-    let stationLabel = 'Office QR';
-    if (parsed.payload.kind === 'station') {
-      if (parsed.payload.date !== today) {
-        setFeedback({
-          type: 'err',
-          text: `This QR code is for ${parsed.payload.date}. Please scan today's (${today}) station QR.`,
-        });
-        return;
-      }
-      stationLabel = parsed.payload.station;
-    } else if (parsed.payload.kind === 'employee') {
-      if (parsed.payload.uid !== profile.uid) {
-        setFeedback({
-          type: 'err',
-          text: 'Scanned badge belongs to another employee. Scan the station QR or your own badge.',
-        });
-        return;
-      }
-      stationLabel = 'Employee QR Badge';
+    if (parsed.payload.kind !== 'station') {
+      setFeedback({
+        type: 'err',
+        text: "Please scan today's Office QR code. Employee badges can only be scanned at the Admin kiosk.",
+      });
+      return;
     }
+
+    if (parsed.payload.date !== today) {
+      setFeedback({
+        type: 'err',
+        text: `This Office QR code is for ${parsed.payload.date}. Please scan today's (${today}) Office QR code.`,
+      });
+      return;
+    }
+
+    const stationLabel = parsed.payload.station;
 
     setBusy(true);
     setFeedback(null);
@@ -190,10 +212,27 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
       const outcome = await qrTakeAttendance(profile, todayRecord, stationLabel);
       setNowTime(new Date());
       if (outcome.status === 'clocked-in') {
-        setFeedback({
-          type: 'ok',
-          text: `QR verified (${stationLabel}). Clocked in for today (next QR scan available in 1 hour).`,
-        });
+        if (outcome.attendanceStatus === 'late') {
+          const alert = await dispatchLateEmailAlert({
+            employee: profile,
+            date: outcome.date,
+            clockIn: outcome.clockIn,
+            adminEmails: emailConfig.adminAlertEmail ? [emailConfig.adminAlertEmail] : undefined,
+            emailFrom: emailConfig.emailFrom,
+          });
+          setLateEmailAlert(alert);
+          setFeedback({
+            type: 'ok',
+            text: alert.autoSent
+              ? `QR verified (${stationLabel}). Clocked in late at ${outcome.clockIn} — Email alert sent to you and Admin.`
+              : `QR verified (${stationLabel}). Clocked in late at ${outcome.clockIn} — send Email alert to you and Admin below.`,
+          });
+        } else {
+          setFeedback({
+            type: 'ok',
+            text: `QR verified (${stationLabel}). Clocked in for today (next QR scan available in 1 hour).`,
+          });
+        }
       } else if (outcome.status === 'clocked-out') {
         setFeedback({
           type: 'ok',
@@ -208,7 +247,10 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
         setFeedback({ type: 'err', text: 'You have already clocked in and out for today.' });
       }
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'QR attendance failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Unable to record attendance right now. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -228,7 +270,10 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
       setEditingProfile(false);
       setFeedback({ type: 'ok', text: 'Profile updated.' });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Profile update failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Could not update profile. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -253,7 +298,10 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
       setReason('');
       setFeedback({ type: 'ok', text: 'Request submitted for review.' });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Submission failed.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Could not submit request. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -265,7 +313,10 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
       await withdrawLeaveRequest(id);
       setFeedback({ type: 'ok', text: 'Pending request withdrawn.' });
     } catch (err) {
-      setFeedback({ type: 'err', text: err instanceof Error ? err.message : 'Unable to withdraw.' });
+      setFeedback({
+        type: 'err',
+        text: toFriendlyMessage(err, 'Unable to withdraw request. Please try again.'),
+      });
     } finally {
       setBusy(false);
     }
@@ -450,6 +501,13 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
         </div>
       )}
 
+      {lateEmailAlert && (
+        <LateEmailAlertCard
+          alert={lateEmailAlert}
+          onDismiss={() => setLateEmailAlert(null)}
+        />
+      )}
+
       {/* Top Row: Live Time Clock & Personal Summary */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <section className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-6">
@@ -475,132 +533,121 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
             </div>
           </div>
 
-          {!todayRecord ? (
-            <div className="space-y-4 pt-2 border-t border-slate-100">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
-                  Attendance Note (optional)
-                </label>
-                <input
-                  type="text"
-                  maxLength={300}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Optional check-in note..."
-                  className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                />
-              </div>
+          <div className="grid grid-cols-1 md:grid-cols-12 gap-5 pt-3 border-t border-slate-100 items-start">
+            <div className="md:col-span-6 space-y-4">
+              {!todayRecord ? (
+                <>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-slate-700">
+                      Attendance Note (optional)
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={300}
+                      value={notes}
+                      onChange={(e) => setNotes(e.target.value)}
+                      placeholder="Optional check-in note..."
+                      className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleClockIn}
+                    disabled={busy}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    <LogIn className="w-4 h-4" />
+                    {busy ? 'Recording...' : 'Manual Clock In'}
+                  </button>
+                </>
+              ) : !todayRecord.clockOut ? (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-3 py-2 px-3 bg-slate-50 border border-slate-200 rounded-lg text-sm">
+                    <div className="space-x-2">
+                      <span className="text-slate-500">Clocked in at</span>
+                      <span className="font-mono font-semibold text-slate-900 tabular-nums">
+                        {todayRecord.clockIn}
+                      </span>
+                    </div>
+                    <div className="font-mono text-sm font-medium text-blue-700 tabular-nums">
+                      Elapsed: {formatHours(elapsedMinutes / 60)}
+                    </div>
+                  </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setScannerOpen(true)}
-                  disabled={busy}
-                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
-                >
-                  <QrCode className="w-4 h-4" />
-                  Scan QR to Clock In
-                </button>
-                <button
-                  type="button"
-                  onClick={handleClockIn}
-                  disabled={busy}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-white border border-slate-200 hover:bg-slate-50 disabled:opacity-50 text-slate-800 text-sm font-medium rounded-lg transition-colors cursor-pointer"
-                >
-                  <LogIn className="w-4 h-4" />
-                  {busy ? 'Recording...' : 'Manual Clock In'}
-                </button>
-              </div>
-            </div>
-          ) : !todayRecord.clockOut ? (
-            <div className="space-y-4 pt-2 border-t border-slate-100">
-              <div className="flex flex-wrap items-center justify-between gap-4 py-2 px-3 bg-slate-50 border border-slate-200 rounded-lg text-sm">
-                <div className="space-x-2">
-                  <span className="text-slate-500">Clocked in at</span>
-                  <span className="font-mono font-semibold text-slate-900 tabular-nums">
-                    {todayRecord.clockIn}
-                  </span>
-                </div>
-                <div className="font-mono text-sm font-medium text-blue-700 tabular-nums">
-                  Elapsed: {formatHours(elapsedMinutes / 60)}
-                </div>
-              </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-700">
+                        Break (min)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={480}
+                        value={breakMinutes}
+                        onChange={(e) => setBreakMinutes(Number(e.target.value))}
+                        className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-medium text-slate-700">
+                        Checkout Note
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={300}
+                        value={notes}
+                        onChange={(e) => setNotes(e.target.value)}
+                        placeholder={todayRecord.notes || 'Optional note'}
+                        className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                      />
+                    </div>
+                  </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700">
-                    Break Duration (minutes)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={480}
-                    value={breakMinutes}
-                    onChange={(e) => setBreakMinutes(Number(e.target.value))}
-                    className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
-                <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-700">
-                    End-of-Day Note (optional)
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={300}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder={todayRecord.notes || 'Optional checkout note'}
-                    className="w-full h-9 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
-                  />
-                </div>
-              </div>
+                  {qrCooldown.blocked && (
+                    <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
+                      QR cooldown active (1 scan/hour): scanned at {qrCooldown.lastScanTimeLabel}. Next QR scan allowed at {qrCooldown.nextAllowedTimeLabel} ({qrCooldown.remainingMinutes}m remaining).
+                    </div>
+                  )}
 
-              {qrCooldown.blocked && (
-                <div className="px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800">
-                  QR cooldown active (1 scan/hour): scanned at {qrCooldown.lastScanTimeLabel}. Next QR scan allowed at {qrCooldown.nextAllowedTimeLabel} ({qrCooldown.remainingMinutes}m remaining).
+                  <button
+                    type="button"
+                    onClick={handleClockOut}
+                    disabled={busy}
+                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                  >
+                    <LogOut className="w-4 h-4" />
+                    {busy ? 'Closing Shift...' : 'Manual Clock Out'}
+                  </button>
+                </>
+              ) : (
+                <div className="space-y-3">
+                  <AttendanceStatusText status={todayRecord.status} />
+                  <div className="text-sm text-slate-600 tabular-nums">
+                    Logged <span className="font-mono font-medium text-slate-900">{todayRecord.clockIn}</span> to{' '}
+                    <span className="font-mono font-medium text-slate-900">{todayRecord.clockOut}</span> ({todayRecord.breakMinutes}m break)
+                  </div>
+                  <div className="pt-2 border-t border-slate-100">
+                    <div className="text-xs text-slate-500">Net Hours Today</div>
+                    <div className="text-xl font-mono font-semibold text-slate-900 tabular-nums">
+                      {todayRecord.totalHours.toFixed(2)}h
+                    </div>
+                  </div>
                 </div>
               )}
+            </div>
 
-              <div className="flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => setScannerOpen(true)}
-                  disabled={busy}
-                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
-                >
-                  <QrCode className="w-4 h-4" />
-                  {qrCooldown.blocked
-                    ? `Scan QR to Clock Out (${qrCooldown.remainingMinutes}m cooldown)`
-                    : 'Scan QR to Clock Out'}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleClockOut}
-                  disabled={busy}
-                  className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
-                >
-                  <LogOut className="w-4 h-4" />
-                  {busy ? 'Closing Shift...' : 'Manual Clock Out'}
-                </button>
+            <div className="md:col-span-6 space-y-2">
+              <div className="text-xs font-medium text-slate-700">
+                Always-On Office QR Scanner
               </div>
+              <LiveQrScanner
+                onDetected={handleQrScanned}
+                busy={busy}
+                compact
+                label="Scan Office QR · Always On"
+              />
             </div>
-          ) : (
-            <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
-                <AttendanceStatusText status={todayRecord.status} />
-                <div className="text-sm text-slate-600 tabular-nums">
-                  Logged <span className="font-mono font-medium text-slate-900">{todayRecord.clockIn}</span> to{' '}
-                  <span className="font-mono font-medium text-slate-900">{todayRecord.clockOut}</span> ({todayRecord.breakMinutes}m break)
-                </div>
-              </div>
-              <div className="text-right">
-                <div className="text-xs text-slate-500">Net Hours Today</div>
-                <div className="text-xl font-mono font-semibold text-slate-900 tabular-nums">
-                  {todayRecord.totalHours.toFixed(2)}h
-                </div>
-              </div>
-            </div>
-          )}
+          </div>
         </section>
 
         <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-6 flex flex-col justify-between space-y-5">
@@ -608,7 +655,7 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
             <div>
               <h3 className="text-base font-semibold text-slate-900">{profile.name}</h3>
               <p className="text-xs text-slate-500 mt-0.5">
-                {profile.jobTitle} · {profile.email}
+                {profile.jobTitle} · {profile.username ? `@${profile.username}` : profile.email}
               </p>
             </div>
             <div className="flex items-center gap-2">
@@ -819,15 +866,6 @@ export function EmployeePanel({ activeTab }: { activeTab: EmployeeTab }) {
             </div>
           </form>
         </div>
-      )}
-
-      {scannerOpen && (
-        <QrScannerModal
-          title={todayRecord ? 'Scan QR to Clock Out' : 'Scan QR to Clock In'}
-          subtitle="Scan today's office station QR code or your personal attendance badge."
-          onDetected={handleQrScanned}
-          onClose={() => setScannerOpen(false)}
-        />
       )}
 
       {badgeOpen && (

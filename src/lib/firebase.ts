@@ -1,5 +1,11 @@
-import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider } from 'firebase/auth';
+import { getApps, initializeApp } from 'firebase/app';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  initializeAuth,
+  inMemoryPersistence,
+  type Auth,
+} from 'firebase/auth';
 import { doc, getDocFromServer, initializeFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -11,6 +17,26 @@ export const db = initializeFirestore(
 );
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
+
+let provisioningAuthInstance: Auth | null = null;
+
+/**
+ * Secondary in-memory Auth instance used strictly by Admins to provision new employee
+ * username/password accounts without signing out of the Admin's active Google session.
+ */
+export function getProvisioningAuth(): Auth {
+  if (provisioningAuthInstance) return provisioningAuthInstance;
+  const existing = getApps().find((a) => a.name === 'employee-provisioner');
+  const secondaryApp = existing ?? initializeApp(firebaseConfig, 'employee-provisioner');
+  try {
+    provisioningAuthInstance = initializeAuth(secondaryApp, {
+      persistence: inMemoryPersistence,
+    });
+  } catch {
+    provisioningAuthInstance = getAuth(secondaryApp);
+  }
+  return provisioningAuthInstance;
+}
 
 export const BOOTSTRAPPED_ADMIN_EMAIL = 'virendramalviya748929@gmail.com';
 

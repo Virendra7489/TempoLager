@@ -1,6 +1,7 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useContext, useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
+  signInWithEmailAndPassword,
   signInWithPopup,
   signOut as firebaseSignOut,
   type User,
@@ -24,6 +25,15 @@ import {
   checkIsAdminUser,
   ensureEmployeeProfile,
 } from '../lib/attendanceService';
+import {
+  fetchServerEmailConfig,
+  getSavedEmailRoutingConfig,
+  persistEmailRoutingConfig,
+  syncServerEmailConfig,
+  type EmailRoutingConfig,
+} from '../lib/email';
+import { toFriendlyMessage } from '../lib/errors';
+import { isValidUsername, sanitizeEmail, usernameToAuthEmail } from '../lib/validation';
 import type {
   AttendanceRecord,
   EmployeeProfile,
@@ -44,10 +54,14 @@ interface AppContextValue {
   attendanceRecords: AttendanceRecord[];
   leaveRequests: LeaveRequest[];
   performanceReviews: PerformanceReview[];
+  emailConfig: EmailRoutingConfig;
+  updateEmailConfig: (next: EmailRoutingConfig) => Promise<void>;
   signInWithGoogle: () => Promise<void>;
+  signInWithUsernamePassword: (username: string, password: string) => Promise<void>;
   signOut: () => Promise<void>;
   retryProfileInit: () => Promise<void>;
   authError: string | null;
+  clearAuthError: () => void;
 }
 
 const AppContext = createContext<AppContextValue | undefined>(undefined);
@@ -55,6 +69,11 @@ const AppContext = createContext<AppContextValue | undefined>(undefined);
 function isTransientOfflineError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   return msg.includes('client is offline') || msg.includes('unavailable');
+}
+
+function isUnprovisionedOrInactiveError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return msg.includes('not been added by an administrator') || msg.includes('account is inactive');
 }
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
@@ -65,11 +84,15 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [loadingData, setLoadingData] = useState(false);
   const [workspacePanel, setWorkspacePanel] = useState<WorkspacePanel>('employee');
   const [authError, setAuthError] = useState<string | null>(null);
+  const preserveAuthErrorRef = useRef(false);
 
   const [employees, setEmployees] = useState<EmployeeProfile[]>([]);
   const [attendanceRecords, setAttendanceRecords] = useState<AttendanceRecord[]>([]);
   const [leaveRequests, setLeaveRequests] = useState<LeaveRequest[]>([]);
   const [performanceReviews, setPerformanceReviews] = useState<PerformanceReview[]>([]);
+  const [emailConfig, setEmailConfig] = useState<EmailRoutingConfig>(() =>
+    getSavedEmailRoutingConfig()
+  );
 
   const initializeUserSession = async (firebaseUser: User) => {
     setAuthError(null);
@@ -97,7 +120,17 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       }
     } catch (err) {
       console.error('Auth initialization error:', err);
-      setAuthError(err instanceof Error ? err.message : 'Unable to initialize profile.');
+      const friendly = toFriendlyMessage(
+        err,
+        'Unable to load your workspace right now. Please try again.'
+      );
+      if (isUnprovisionedOrInactiveError(err)) {
+        preserveAuthErrorRef.current = true;
+        setAuthError(friendly);
+        await firebaseSignOut(auth).catch(() => {});
+      } else {
+        setAuthError(friendly);
+      }
     } finally {
       setAuthReady(true);
       setLoadingData(false);
@@ -107,7 +140,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (firebaseUser) => {
       setUser(firebaseUser);
-      setAuthError(null);
+      if (preserveAuthErrorRef.current) {
+        preserveAuthErrorRef.current = false;
+      } else {
+        setAuthError(null);
+      }
       if (!firebaseUser) {
         setProfile(null);
         setIsAdmin(false);
@@ -230,16 +267,93 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, user?.uid, profile?.uid, isAdmin]);
 
+  // Auto-select EMAIL_FROM & ADMIN_ALERT_EMAIL from the signed-in user/admin and sync with server
+  useEffect(() => {
+    if (!authReady || !user || !profile) return;
+    let active = true;
+
+    const syncRouting = async () => {
+      try {
+        const idToken = await user.getIdToken();
+        const saved = getSavedEmailRoutingConfig();
+        const userEmail = sanitizeEmail(profile.email || user.email || '');
+
+        if (isAdmin) {
+          const initialConfig: EmailRoutingConfig = {
+            emailFrom: saved.emailFrom || userEmail,
+            adminAlertEmail: saved.adminAlertEmail || userEmail,
+          };
+          persistEmailRoutingConfig(initialConfig);
+          const synced = await syncServerEmailConfig(idToken, initialConfig);
+          if (active) setEmailConfig(synced);
+        } else {
+          const serverCfg = await fetchServerEmailConfig(idToken);
+          const resolved: EmailRoutingConfig = {
+            emailFrom: serverCfg.emailFrom || userEmail,
+            adminAlertEmail: serverCfg.adminAlertEmail || saved.adminAlertEmail,
+          };
+          if (active) setEmailConfig(resolved);
+        }
+      } catch {
+        // Non-blocking auto-selection fallback
+      }
+    };
+
+    void syncRouting();
+    return () => {
+      active = false;
+    };
+  }, [authReady, user, profile?.uid, profile?.email, isAdmin]);
+
+  const updateEmailConfig = async (next: EmailRoutingConfig) => {
+    const cleaned: EmailRoutingConfig = {
+      emailFrom: sanitizeEmail(next.emailFrom) || sanitizeEmail(profile?.email || ''),
+      adminAlertEmail: sanitizeEmail(next.adminAlertEmail) || sanitizeEmail(profile?.email || ''),
+    };
+    persistEmailRoutingConfig(cleaned);
+    setEmailConfig(cleaned);
+    if (user && isAdmin) {
+      const idToken = await user.getIdToken();
+      const synced = await syncServerEmailConfig(idToken, cleaned);
+      setEmailConfig(synced);
+    }
+  };
+
   const signInWithGoogle = async () => {
     setAuthError(null);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setAuthError(err instanceof Error ? err.message : 'Google sign-in failed.');
+      setAuthError(toFriendlyMessage(err, 'Unable to sign in right now. Please try again.'));
+    }
+  };
+
+  const signInWithUsernamePassword = async (username: string, password: string) => {
+    setAuthError(null);
+    const trimmedUser = username.trim().toLowerCase();
+    if (!trimmedUser || !password) {
+      setAuthError('Please enter both username and password.');
+      return;
+    }
+    if (!isValidUsername(trimmedUser)) {
+      setAuthError(
+        'Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.'
+      );
+      return;
+    }
+    try {
+      const authEmail = usernameToAuthEmail(trimmedUser);
+      await signInWithEmailAndPassword(auth, authEmail, password);
+    } catch (err) {
+      setAuthError(
+        toFriendlyMessage(err, 'Invalid username or password. Please check your credentials and try again.')
+      );
     }
   };
 
   const signOut = async () => {
+    preserveAuthErrorRef.current = false;
+    setAuthError(null);
     await firebaseSignOut(auth);
   };
 
@@ -247,6 +361,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!auth.currentUser) return;
     await initializeUserSession(auth.currentUser);
   };
+
+  const clearAuthError = () => setAuthError(null);
 
   return (
     <AppContext.Provider
@@ -262,10 +378,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         attendanceRecords,
         leaveRequests,
         performanceReviews,
+        emailConfig,
+        updateEmailConfig,
         signInWithGoogle,
+        signInWithUsernamePassword,
         signOut,
         retryProfileInit,
         authError,
+        clearAuthError,
       }}
     >
       {children}

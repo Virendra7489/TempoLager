@@ -41,6 +41,12 @@ service cloud.firestore {
       return isBootstrappedAdmin() || (isVerifiedUser() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
+    function isActiveEmployee() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/employees/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/employees/$(request.auth.uid)).data.status == 'active';
+    }
+
     // ── Validation Blueprints ───────────────────────────────────────────────
 
     function isValidAdminRecord(data) {
@@ -61,13 +67,14 @@ service cloud.firestore {
         data.keys().hasOnly([
           'uid', 'name', 'email', 'department', 'jobTitle', 'role',
           'workMode', 'shiftStart', 'shiftEnd', 'weeklyTargetHours',
-          'status', 'isSeeded', 'createdAt', 'updatedAt'
+          'status', 'isSeeded', 'username', 'createdAt', 'updatedAt'
         ]) &&
         isValidId(data.uid) &&
         data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
         data.email is string && data.email.size() >= 3 && data.email.size() <= 120 &&
         data.department is string && data.department.size() >= 1 && data.department.size() <= 60 &&
         data.jobTitle is string && data.jobTitle.size() >= 1 && data.jobTitle.size() <= 80 &&
+        (!('username' in data) || (data.username is string && data.username.size() <= 32 && data.username.matches('^$|^[a-z0-9._-]{3,32}$'))) &&
         data.role is string && data.role in ['admin', 'employee'] &&
         data.workMode is string && data.workMode in ['office', 'remote', 'hybrid'] &&
         data.shiftStart is string && data.shiftStart.size() == 5 && data.shiftStart.matches('^([01]\\d|2[0-3]):[0-5]\\d$') &&
@@ -174,22 +181,15 @@ service cloud.firestore {
     match /employees/{employeeId} {
       allow get: if isSignedIn() && isValidId(employeeId) && (isOwner(employeeId) || isAdmin());
       allow list: if isSignedIn() && (isAdmin() || resource.data.uid == request.auth.uid);
+      // Only Admins can create employee profiles (username/password employees cannot self-register)
       allow create: if isVerifiedUser() &&
+        isAdmin() &&
         isValidId(employeeId) &&
         isValidEmployee(incoming()) &&
+        incoming().uid == employeeId &&
         incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (
-          isAdmin() ||
-          (
-            isOwner(employeeId) &&
-            incoming().uid == request.auth.uid &&
-            incoming().role == 'employee' &&
-            incoming().status == 'active' &&
-            incoming().isSeeded == false
-          )
-        );
-      allow update: if isVerifiedUser() &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
         isValidId(employeeId) &&
         isValidEmployee(incoming()) &&
         incoming().createdAt == existing().createdAt &&
@@ -206,6 +206,7 @@ service cloud.firestore {
           ) ||
           (
             isOwner(employeeId) &&
+            existing().status == 'active' &&
             incoming().role == existing().role &&
             incoming().status == existing().status &&
             incoming().isSeeded == existing().isSeeded &&
@@ -220,7 +221,7 @@ service cloud.firestore {
     match /attendance/{recordId} {
       allow get: if isSignedIn() && isValidId(recordId) && (isAdmin() || existing().employeeId == request.auth.uid);
       allow list: if isSignedIn() && (isAdmin() || resource.data.employeeId == request.auth.uid);
-      allow create: if isVerifiedUser() &&
+      allow create: if isSignedIn() &&
         isValidId(recordId) &&
         isValidAttendance(incoming()) &&
         incoming().createdAt == request.time &&
@@ -233,10 +234,10 @@ service cloud.firestore {
           (
             incoming().employeeId == request.auth.uid &&
             incoming().regularized == false &&
-            exists(/databases/$(database)/documents/employees/$(request.auth.uid))
+            isActiveEmployee()
           )
         );
-      allow update: if isVerifiedUser() &&
+      allow update: if isSignedIn() &&
         isValidId(recordId) &&
         isValidAttendance(incoming()) &&
         incoming().employeeId == existing().employeeId &&
@@ -256,6 +257,7 @@ service cloud.firestore {
             existing().employeeId == request.auth.uid &&
             existing().clockOut == '' &&
             incoming().clockOut != '' &&
+            isActiveEmployee() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'clockOut', 'breakMinutes', 'totalHours', 'status', 'notes', 'updatedAt'
             ])
@@ -267,7 +269,7 @@ service cloud.firestore {
     match /leaveRequests/{requestId} {
       allow get: if isSignedIn() && isValidId(requestId) && (isAdmin() || existing().employeeId == request.auth.uid);
       allow list: if isSignedIn() && (isAdmin() || resource.data.employeeId == request.auth.uid);
-      allow create: if isVerifiedUser() &&
+      allow create: if isSignedIn() &&
         isValidId(requestId) &&
         isValidLeaveRequest(incoming()) &&
         incoming().createdAt == request.time &&
@@ -282,10 +284,10 @@ service cloud.firestore {
           ) ||
           (
             incoming().employeeId == request.auth.uid &&
-            exists(/databases/$(database)/documents/employees/$(request.auth.uid))
+            isActiveEmployee()
           )
         );
-      allow update: if isVerifiedUser() &&
+      allow update: if isSignedIn() &&
         isValidId(requestId) &&
         isValidLeaveRequest(incoming()) &&
         incoming().employeeId == existing().employeeId &&
@@ -304,14 +306,15 @@ service cloud.firestore {
             existing().employeeId == request.auth.uid &&
             existing().status == 'pending' &&
             incoming().status == 'pending' &&
+            isActiveEmployee() &&
             incoming().diff(existing()).affectedKeys().hasOnly([
               'type', 'startDate', 'endDate', 'reason', 'updatedAt'
             ])
           )
         );
-      allow delete: if isVerifiedUser() &&
+      allow delete: if isSignedIn() &&
         isValidId(requestId) &&
-        (isAdmin() || (existing().employeeId == request.auth.uid && existing().status == 'pending'));
+        (isAdmin() || (existing().employeeId == request.auth.uid && existing().status == 'pending' && isActiveEmployee()));
     }
 
     match /performanceReviews/{reviewId} {

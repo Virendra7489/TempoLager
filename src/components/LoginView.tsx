@@ -1,30 +1,66 @@
-import { BarChart3, Clock, RotateCcw, ShieldCheck, Users } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import {
+  BarChart3,
+  Clock,
+  Eye,
+  EyeOff,
+  KeyRound,
+  RotateCcw,
+  ShieldCheck,
+  Users,
+} from 'lucide-react';
 import { useApp } from '../context/AppContext';
+import { toFriendlyMessage } from '../lib/errors';
 import { navigateToUrl, parseLocationRoute } from '../lib/router';
 
-function formatAuthError(rawError: string | null): string | null {
-  if (!rawError) return null;
-  try {
-    const parsed = JSON.parse(rawError);
-    if (parsed && typeof parsed.error === 'string') {
-      return parsed.error;
-    }
-  } catch {
-    // Plain error string
-  }
-  return rawError;
-}
-
 export function LoginView() {
-  const { user, signInWithGoogle, signOut, retryProfileInit, loadingData, authError } = useApp();
-  const route = parseLocationRoute();
-  const displayError = formatAuthError(authError);
+  const {
+    user,
+    signInWithGoogle,
+    signInWithUsernamePassword,
+    signOut,
+    retryProfileInit,
+    loadingData,
+    authError,
+    clearAuthError,
+  } = useApp();
+
+  const [route, setRoute] = useState(() => parseLocationRoute());
+  const [rootMode, setRootMode] = useState<'employee' | 'admin'>('employee');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRoute(parseLocationRoute());
+      clearAuthError();
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [clearAuthError]);
+
+  const activeLoginMode: 'employee' | 'admin' = !route.isRoot
+    ? route.panel
+    : rootMode;
+
+  const displayError = authError
+    ? toFriendlyMessage(authError, 'Unable to sign in right now. Please try again.')
+    : null;
+
   const targetLabel =
-    route.panel === 'admin' && !route.isRoot
-      ? 'Admin Panel (/admin)'
-      : !route.isRoot
-        ? 'Employee Panel (/employee)'
-        : 'Workspace';
+    activeLoginMode === 'admin' ? 'Admin Panel (/admin)' : 'Employee Panel (/employee)';
+
+  const handleEmployeeLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      await signInWithUsernamePassword(username, password);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col">
@@ -44,10 +80,11 @@ export function LoginView() {
             href="/employee/attendance"
             onClick={(e) => {
               e.preventDefault();
+              setRootMode('employee');
               navigateToUrl('/employee/attendance');
             }}
             className={`hover:text-slate-900 whitespace-nowrap ${
-              !route.isRoot && route.panel === 'employee' ? 'text-blue-600 font-semibold' : ''
+              activeLoginMode === 'employee' ? 'text-blue-600 font-semibold' : ''
             }`}
           >
             Employee Panel (/employee)
@@ -56,10 +93,11 @@ export function LoginView() {
             href="/admin/overview"
             onClick={(e) => {
               e.preventDefault();
+              setRootMode('admin');
               navigateToUrl('/admin/overview');
             }}
             className={`hover:text-slate-900 whitespace-nowrap ${
-              !route.isRoot && route.panel === 'admin' ? 'text-blue-600 font-semibold' : ''
+              activeLoginMode === 'admin' ? 'text-blue-600 font-semibold' : ''
             }`}
           >
             Admin Panel (/admin)
@@ -78,7 +116,11 @@ export function LoginView() {
                 Structured shift tracking, team oversight, and individual performance analysis.
               </h1>
               <p className="text-base text-slate-600 leading-relaxed max-w-xl">
-                TempoLedger separates daily employee timekeeping at <span className="font-mono text-sm text-slate-800">/employee</span> from administrative workforce governance at <span className="font-mono text-sm text-slate-800">/admin</span> while giving every team member transparent access to their attendance metrics.
+                TempoLedger separates daily employee timekeeping at{' '}
+                <span className="font-mono text-sm text-slate-800">/employee</span> from
+                administrative workforce governance at{' '}
+                <span className="font-mono text-sm text-slate-800">/admin</span> while giving every
+                team member transparent access to their attendance metrics.
               </p>
             </div>
 
@@ -89,7 +131,7 @@ export function LoginView() {
                   Employee Panel
                 </div>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  QR code clock-in and clock-out, personal QR badges, attendance logs, and leave requests.
+                  Username &amp; password sign-in, QR code attendance, personal QR badges, and leave requests.
                 </p>
               </div>
               <div className="space-y-1.5">
@@ -98,7 +140,7 @@ export function LoginView() {
                   Admin Panel
                 </div>
                 <p className="text-xs text-slate-500 leading-relaxed">
-                  QR attendance kiosk, directory permissions, shift schedules, and leave approvals.
+                  Add employees with credentials, QR attendance kiosk, shift schedules, and leave approvals.
                 </p>
               </div>
               <div className="space-y-1.5">
@@ -114,17 +156,56 @@ export function LoginView() {
           </section>
 
           <section className="lg:col-span-5 bg-white border border-slate-200 rounded-xl p-8 flex flex-col justify-center space-y-6">
+            {!user && route.isRoot && (
+              <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRootMode('employee');
+                    clearAuthError();
+                  }}
+                  className={`py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    activeLoginMode === 'employee'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Employee Login
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRootMode('admin');
+                    clearAuthError();
+                  }}
+                  className={`py-2 px-3 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    activeLoginMode === 'admin'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Admin Login
+                </button>
+              </div>
+            )}
+
             <div className="space-y-2">
               <div className="w-10 h-10 rounded-lg bg-slate-100 border border-slate-200 flex items-center justify-center text-slate-700">
-                <Users className="w-5 h-5" />
+                {activeLoginMode === 'admin' ? (
+                  <Users className="w-5 h-5" />
+                ) : (
+                  <KeyRound className="w-5 h-5" />
+                )}
               </div>
               <h2 className="text-xl font-semibold text-slate-900 pt-2">
                 {user ? 'Reconnect Workspace' : `Sign in to ${targetLabel}`}
               </h2>
               <p className="text-sm text-slate-600">
                 {user
-                  ? `Signed in as ${user.email}. Retry loading your workspace profile or switch accounts.`
-                  : 'Authenticate with your Google account to continue directly to your requested portal.'}
+                  ? `Signed in. Retry loading your workspace profile or sign out.`
+                  : activeLoginMode === 'admin'
+                    ? 'Sign in with your administrator Google account to manage staff and attendance.'
+                    : 'Enter the username and password provided by your administrator.'}
               </p>
             </div>
 
@@ -153,7 +234,7 @@ export function LoginView() {
                   Sign Out
                 </button>
               </div>
-            ) : (
+            ) : activeLoginMode === 'admin' ? (
               <button
                 type="button"
                 onClick={signInWithGoogle}
@@ -167,11 +248,73 @@ export function LoginView() {
                 </svg>
                 Continue with Google
               </button>
+            ) : (
+              <form onSubmit={handleEmployeeLogin} className="space-y-4">
+                <div className="space-y-1.5">
+                  <label htmlFor="emp-username" className="block text-xs font-medium text-slate-700">
+                    Username
+                  </label>
+                  <input
+                    id="emp-username"
+                    type="text"
+                    required
+                    autoComplete="username"
+                    maxLength={32}
+                    value={username}
+                    onChange={(e) => setUsername(e.target.value)}
+                    placeholder="e.g. elena.vance"
+                    className="w-full h-10 px-3 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label htmlFor="emp-password" className="block text-xs font-medium text-slate-700">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="emp-password"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      autoComplete="current-password"
+                      maxLength={128}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      className="w-full h-10 pl-3 pr-10 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-600"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((prev) => !prev)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={submitting || loadingData}
+                  className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 text-white text-sm font-medium rounded-lg transition-colors cursor-pointer"
+                >
+                  {submitting || loadingData ? 'Signing in...' : 'Sign In to Employee Panel'}
+                </button>
+
+                <p className="text-xs text-slate-500">
+                  Credentials are created by your administrator in the Admin Panel.
+                </p>
+              </form>
             )}
 
             <div className="pt-4 border-t border-slate-100 text-xs text-slate-500 space-y-1">
-              <div>Employee URL: <span className="font-mono text-slate-700">/employee</span></div>
-              <div>Admin URL: <span className="font-mono text-slate-700">/admin</span></div>
+              <div>
+                Employee URL: <span className="font-mono text-slate-700">/employee</span> (Username &amp; Password)
+              </div>
+              <div>
+                Admin URL: <span className="font-mono text-slate-700">/admin</span> (Google Sign-In)
+              </div>
             </div>
           </section>
         </div>

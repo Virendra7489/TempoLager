@@ -21,6 +21,7 @@ export interface EmployeeProfile {
   weeklyTargetHours: number;
   status: EmployeeStatus;
   isSeeded: boolean;
+  username?: string;
   createdAt?: Timestamp | null;
   updatedAt?: Timestamp | null;
 }

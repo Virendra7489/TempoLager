@@ -3,6 +3,7 @@ import { Award, Download, Pencil, TrendingUp, Users, X } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { computeEmployeePerformance, exportAttendanceCsv } from '../lib/analytics';
 import { adminSavePerformanceReview } from '../lib/attendanceService';
+import { toFriendlyMessage } from '../lib/errors';
 import type { EmployeeProfile } from '../types';
 import { AttendanceStatusText } from './StatusBadge';
 
@@ -116,7 +117,7 @@ export function PerformanceAnalysisPage({
       setReviewModalOpen(false);
       setFeedback(`Saved ${reviewForm.period} evaluation for ${targetEmployee.name}.`);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Unable to save evaluation.');
+      setFeedback(toFriendlyMessage(err, 'Unable to save evaluation. Please try again.'));
     } finally {
       setBusy(false);
     }

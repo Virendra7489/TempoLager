@@ -9,10 +9,17 @@ import {
   updateDoc,
   writeBatch,
 } from 'firebase/firestore';
-import type { User } from 'firebase/auth';
+import {
+  createUserWithEmailAndPassword,
+  deleteUser,
+  signOut as firebaseSignOut,
+  updateProfile,
+  type User,
+} from 'firebase/auth';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
   db,
+  getProvisioningAuth,
   handleFirestoreError,
   OperationType,
 } from './firebase';
@@ -33,11 +40,14 @@ import {
   determineClockInStatus,
   getCurrentHHMM,
   getTodayDateStr,
+  isValidUsername,
   LIMITS,
+  normalizeUsername,
   sanitizeId,
   sanitizeStr,
   TIME_OR_EMPTY_REGEX,
   TIME_REGEX,
+  usernameToAuthEmail,
 } from './validation';
 import { getQrCooldownStatus, recordQrScanTimestamp } from './qrAttendance';
 
@@ -65,14 +75,23 @@ export async function ensureEmployeeProfile(user: User): Promise<EmployeeProfile
   }
 
   if (existingSnap.exists()) {
+    const data = existingSnap.data() as Omit<EmployeeProfile, 'id'>;
+    if (data.status === 'inactive') {
+      throw new Error('Your employee account is inactive. Please contact your administrator.');
+    }
     return {
       id: existingSnap.id,
-      ...(existingSnap.data() as Omit<EmployeeProfile, 'id'>),
+      ...data,
     };
   }
 
   const isBootstrapped = user.email === BOOTSTRAPPED_ADMIN_EMAIL && user.emailVerified;
-  const role: UserRole = isBootstrapped ? 'admin' : 'employee';
+  if (!isBootstrapped) {
+    throw new Error(
+      'Your account has not been added by an administrator yet. Ask your admin to create your username and password in the Admin Panel.'
+    );
+  }
+  const role: UserRole = 'admin';
 
   const profilePayload = {
     uid,
@@ -130,7 +149,7 @@ export async function clockInEmployee(
   profile: EmployeeProfile,
   workMode: WorkMode,
   notes: string
-): Promise<void> {
+): Promise<{ status: 'present' | 'late'; clockIn: string; date: string }> {
   const date = getTodayDateStr();
   const recordId = sanitizeId(`${profile.uid}_${date}`);
   const clockIn = getCurrentHHMM();
@@ -154,6 +173,7 @@ export async function clockInEmployee(
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     });
+    return { status, clockIn, date };
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
   }
@@ -186,7 +206,7 @@ export async function clockOutEmployee(
 }
 
 export type QrAttendanceOutcome =
-  | { status: 'clocked-in' }
+  | { status: 'clocked-in'; attendanceStatus: 'present' | 'late'; clockIn: string; date: string }
   | { status: 'clocked-out' }
   | { status: 'already-completed' }
   | {
@@ -212,13 +232,18 @@ export async function qrTakeAttendance(
   }
 
   if (!existingTodayRecord) {
-    await clockInEmployee(
+    const result = await clockInEmployee(
       employee,
       'office',
       `QR check-in (${sanitizeStr(stationLabel, 60) || 'Station'})`
     );
     recordQrScanTimestamp(employee.uid);
-    return { status: 'clocked-in' };
+    return {
+      status: 'clocked-in',
+      attendanceStatus: result.status,
+      clockIn: result.clockIn,
+      date: result.date,
+    };
   }
 
   if (!existingTodayRecord.clockOut) {
@@ -237,7 +262,12 @@ export async function qrTakeAttendance(
 
 export async function updateOwnWorkProfile(
   uid: string,
-  payload: { name: string; department: string; jobTitle: string; workMode: WorkMode }
+  payload: {
+    name: string;
+    department: string;
+    jobTitle: string;
+    workMode: WorkMode;
+  }
 ): Promise<void> {
   const path = `employees/${uid}`;
   try {
@@ -305,6 +335,8 @@ export async function adminUpsertEmployee(
     shiftEnd: string;
     weeklyTargetHours: number;
     status: EmployeeStatus;
+    username?: string;
+    password?: string;
   },
   actorUid: string
 ): Promise<void> {
@@ -348,11 +380,32 @@ export async function adminUpsertEmployee(
     return;
   }
 
-  const newId = sanitizeId(`emp_${payload.name.toLowerCase().replace(/\s+/g, '_')}_${Date.now().toString().slice(-4)}`);
+  const rawUsername = (payload.username || '').trim().toLowerCase();
+  if (!isValidUsername(rawUsername)) {
+    throw new Error(
+      'Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens.'
+    );
+  }
+  const cleanUsername = normalizeUsername(rawUsername);
+  const password = payload.password || '';
+  if (password.length < LIMITS.passwordMin) {
+    throw new Error('Password must be at least 6 characters long.');
+  }
+
+  const provAuth = getProvisioningAuth();
+  const authEmail = usernameToAuthEmail(cleanUsername);
+  const cred = await createUserWithEmailAndPassword(provAuth, authEmail, password);
+  const newId = sanitizeId(cred.user.uid);
   const path = `employees/${newId}`;
+
   try {
+    await updateProfile(cred.user, {
+      displayName: sanitizeStr(payload.name, LIMITS.nameMax),
+    }).catch(() => {});
+
     await setDoc(doc(db, 'employees', newId), {
       uid: newId,
+      username: cleanUsername,
       name: sanitizeStr(payload.name, LIMITS.nameMax),
       email: sanitizeStr(payload.email, LIMITS.emailMax),
       department: sanitizeStr(payload.department, LIMITS.departmentMax),
@@ -368,7 +421,10 @@ export async function adminUpsertEmployee(
       updatedAt: serverTimestamp(),
     });
   } catch (error) {
+    await deleteUser(cred.user).catch(() => {});
     handleFirestoreError(error, OperationType.CREATE, path);
+  } finally {
+    await firebaseSignOut(provAuth).catch(() => {});
   }
 }
 

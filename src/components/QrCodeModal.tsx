@@ -3,35 +3,47 @@ import jsQR from 'jsqr';
 import { Camera, Download, QrCode, Upload, X } from 'lucide-react';
 import { generateQrDataUrl } from '../lib/qrAttendance';
 
-export function QrScannerModal({
-  title,
-  subtitle,
+export function LiveQrScanner({
   onDetected,
-  onClose,
+  busy = false,
+  compact = false,
+  label = 'Camera Always On',
 }: {
-  title: string;
-  subtitle: string;
   onDetected: (rawText: string) => void;
-  onClose: () => void;
+  busy?: boolean;
+  compact?: boolean;
+  label?: string;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const onDetectedRef = useRef(onDetected);
+  const busyRef = useRef(busy);
+  const lastScanRef = useRef<{ text: string; at: number }>({ text: '', at: 0 });
 
   const [cameraState, setCameraState] = useState<'starting' | 'active' | 'unavailable'>('starting');
   const [cameraError, setCameraError] = useState<string>('');
   const [scanError, setScanError] = useState<string>('');
-  const handledRef = useRef(false);
+  const [scanFlash, setScanFlash] = useState<boolean>(false);
+
+  useEffect(() => {
+    onDetectedRef.current = onDetected;
+  }, [onDetected]);
+
+  useEffect(() => {
+    busyRef.current = busy;
+  }, [busy]);
 
   useEffect(() => {
     let stream: MediaStream | null = null;
     let rafId = 0;
     let cancelled = false;
+    let flashTimer: ReturnType<typeof setTimeout> | null = null;
 
     const startCamera = async () => {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setCameraState('unavailable');
-        setCameraError('Camera API is not supported in this browser. Use "Upload QR Image" below.');
+        setCameraError('Camera is unavailable on this device. You can upload a QR image below.');
         return;
       }
 
@@ -56,17 +68,18 @@ export function QrScannerModal({
         setCameraState('unavailable');
         setCameraError(
           err instanceof Error && err.name === 'NotAllowedError'
-            ? 'Camera permission was denied. Allow camera access or upload a QR image below.'
-            : 'No live camera detected. You can upload a saved QR code image below.'
+            ? 'Camera access is turned off. Allow camera access or upload a QR image below.'
+            : 'No live camera found. Upload a saved QR image below.'
         );
       }
     };
 
     const tick = () => {
-      if (cancelled || handledRef.current) return;
+      if (cancelled) return;
       const video = videoRef.current;
       const canvas = canvasRef.current;
-      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA) {
+
+      if (video && canvas && video.readyState === video.HAVE_ENOUGH_DATA && !busyRef.current) {
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
         const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -77,12 +90,21 @@ export function QrScannerModal({
             inversionAttempts: 'dontInvert',
           });
           if (code?.data) {
-            handledRef.current = true;
-            onDetected(code.data);
-            return;
+            const now = Date.now();
+            const isSameRecent =
+              lastScanRef.current.text === code.data && now - lastScanRef.current.at < 3000;
+            if (!isSameRecent) {
+              lastScanRef.current = { text: code.data, at: now };
+              setScanError('');
+              setScanFlash(true);
+              if (flashTimer) clearTimeout(flashTimer);
+              flashTimer = setTimeout(() => setScanFlash(false), 1200);
+              onDetectedRef.current(code.data);
+            }
           }
         }
       }
+
       rafId = requestAnimationFrame(tick);
     };
 
@@ -91,14 +113,16 @@ export function QrScannerModal({
     return () => {
       cancelled = true;
       if (rafId) cancelAnimationFrame(rafId);
+      if (flashTimer) clearTimeout(flashTimer);
       if (stream) {
         stream.getTracks().forEach((t) => t.stop());
       }
     };
-  }, [onDetected]);
+  }, []);
 
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     setScanError('');
 
@@ -119,7 +143,7 @@ export function QrScannerModal({
       const code = jsQR(imageData.data, imageData.width, imageData.height);
       URL.revokeObjectURL(objectUrl);
       if (code?.data) {
-        onDetected(code.data);
+        onDetectedRef.current(code.data);
       } else {
         setScanError('No readable QR code found in the selected image.');
       }
@@ -132,81 +156,80 @@ export function QrScannerModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
-      <div className="bg-white border border-slate-200 rounded-xl max-w-md w-full p-6 space-y-4">
-        <div className="flex items-start justify-between gap-4">
-          <div>
-            <h3 className="text-lg font-semibold text-slate-900">{title}</h3>
-            <p className="text-xs text-slate-500 mt-0.5">{subtitle}</p>
-          </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 text-slate-400 hover:text-slate-700 cursor-pointer"
-            aria-label="Close scanner"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+    <div className="space-y-3">
+      <div
+        className={`relative w-full bg-slate-900 rounded-xl overflow-hidden flex items-center justify-center ${
+          compact ? 'h-52' : 'h-72'
+        }`}
+      >
+        <video
+          ref={videoRef}
+          playsInline
+          muted
+          className={`w-full h-full object-cover ${cameraState === 'active' ? 'block' : 'hidden'}`}
+        />
 
-        <div className="relative aspect-square w-full bg-slate-900 rounded-lg overflow-hidden flex items-center justify-center">
-          <video
-            ref={videoRef}
-            playsInline
-            muted
-            className={`w-full h-full object-cover ${cameraState === 'active' ? 'block' : 'hidden'}`}
-          />
-          {cameraState === 'active' && (
+        {cameraState === 'active' && (
+          <>
+            <div className="absolute top-3 left-3 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-900/75 text-white text-xs font-medium">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              {label}
+            </div>
             <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
-              <div className="w-52 h-52 border-2 border-white/80 rounded-lg" />
+              <div
+                className={`${
+                  compact ? 'w-32 h-32' : 'w-44 h-44'
+                } border-2 rounded-lg transition-colors ${
+                  scanFlash ? 'border-emerald-400 bg-emerald-400/10' : 'border-white/80'
+                }`}
+              />
             </div>
-          )}
-          {cameraState === 'starting' && (
-            <div className="text-center px-6 space-y-2 text-slate-300">
-              <Camera className="w-8 h-8 mx-auto" />
-              <div className="text-xs">Starting camera...</div>
-            </div>
-          )}
-          {cameraState === 'unavailable' && (
-            <div className="text-center px-6 space-y-2 text-slate-300">
-              <Camera className="w-8 h-8 mx-auto text-slate-400" />
-              <div className="text-xs leading-relaxed">{cameraError}</div>
-            </div>
-          )}
-        </div>
+          </>
+        )}
 
-        <canvas ref={canvasRef} className="hidden" />
-
-        {scanError && (
-          <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
-            {scanError}
+        {cameraState === 'starting' && (
+          <div className="text-center px-6 space-y-2 text-slate-300">
+            <Camera className="w-7 h-7 mx-auto" />
+            <div className="text-xs">Starting always-on QR camera...</div>
           </div>
         )}
 
-        <div className="flex items-center justify-between gap-3 pt-2 border-t border-slate-100">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept="image/*"
-            onChange={handleImageUpload}
-            className="hidden"
-          />
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
-          >
-            <Upload className="w-3.5 h-3.5" />
-            Upload QR Image
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 text-xs font-medium text-slate-700 border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
-          >
-            Cancel
-          </button>
+        {cameraState === 'unavailable' && (
+          <div className="text-center px-6 space-y-2 text-slate-300 max-w-xs">
+            <Camera className="w-7 h-7 mx-auto text-slate-400" />
+            <div className="text-xs leading-relaxed">{cameraError}</div>
+          </div>
+        )}
+      </div>
+
+      <canvas ref={canvasRef} className="hidden" />
+
+      {scanError && (
+        <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-xs text-red-700">
+          {scanError}
         </div>
+      )}
+
+      <div className="flex items-center justify-between gap-3">
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/*"
+          onChange={handleImageUpload}
+          className="hidden"
+        />
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => fileInputRef.current?.click()}
+          className="inline-flex items-center gap-2 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 disabled:opacity-50 cursor-pointer"
+        >
+          <Upload className="w-3.5 h-3.5" />
+          Upload QR Image
+        </button>
+        <span className="text-xs text-slate-500">
+          {busy ? 'Recording scan...' : 'Scanner ready'}
+        </span>
       </div>
     </div>
   );
